@@ -62,7 +62,7 @@ target_link_libraries(${PROJECT_NAME} PRIVATE dsplib benchmark kissfft pocketfft
 target_compile_definitions(${PROJECT_NAME} PRIVATE KISSFFT_SUPPORT POCKETFFT_SUPPORT)
 
 find_package(FFTW3)
-if (TARGET FFTW3::fftw3)
+if (FFTW3_FOUND AND TARGET FFTW3::fftw3)
     target_link_libraries(${PROJECT_NAME} PRIVATE FFTW3::fftw3)
     target_compile_definitions(${PROJECT_NAME} PRIVATE FFTW_SUPPORT)
 endif()
