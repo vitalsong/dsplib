@@ -8,6 +8,9 @@ namespace dsplib {
 
 /**
  * @brief FFT c2c base class
+ * @note With FFTW, the first in-place FFT or IFFT (including overlapping
+ * buffers) may allocate memory and block while initializing the in-place plan.
+ * Warm up that path before time-critical processing.
  */
 class FftPlanC
 {
@@ -48,8 +51,9 @@ public:
 
     /**
      * @brief r2c FFT solve
-     * @param x [in] input array[n]
-     * @param r [out] result array[n]
+     * @param x [in] n real samples
+     * @param r [out] full spectrum of n complex bins
+     * @pre With FFTW, the input and output buffers must not overlap.
      */
     virtual void solve(span_t<real_t> x, mut_span_t<cmplx_t> r) const {
         r = this->solve(x);

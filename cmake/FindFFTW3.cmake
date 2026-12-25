@@ -22,7 +22,11 @@ find_package(PkgConfig QUIET)
 
 #Determine from PKG
 if(PKG_CONFIG_FOUND AND NOT FFTW3_ROOT)
-  pkg_check_modules(PKG_FFTW QUIET "fftw3")
+  if(DSPLIB_USE_FLOAT32)
+    pkg_check_modules(PKG_FFTW QUIET "fftw3f")
+  else()
+    pkg_check_modules(PKG_FFTW QUIET "fftw3")
+  endif()
 endif()
 
 #Check whether to search static or dynamic libs
@@ -133,4 +137,8 @@ endif()
 
 set(CMAKE_FIND_LIBRARY_SUFFIXES ${CMAKE_FIND_LIBRARY_SUFFIXES_SAV})
 include(FindPackageHandleStandardArgs)
-find_package_handle_standard_args(FFTW3 DEFAULT_MSG FFTW3_INCLUDES FFTW_LIB)
+if(DSPLIB_USE_FLOAT32)
+  find_package_handle_standard_args(FFTW3 DEFAULT_MSG FFTW3_INCLUDES FFTWF_LIB)
+else()
+  find_package_handle_standard_args(FFTW3 DEFAULT_MSG FFTW3_INCLUDES FFTW_LIB)
+endif()

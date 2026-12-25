@@ -45,6 +45,7 @@ target_compile_definitions(pocketfft INTERFACE POCKETFFT_CACHE_SIZE=1 POCKETFFT_
 set(BENCH_SOURCES
     main.cpp
     math.cpp
+    fft_plan.cpp
     fft.cpp
     ifft.cpp
     audio.cpp
@@ -61,7 +62,7 @@ target_link_libraries(${PROJECT_NAME} PRIVATE dsplib benchmark kissfft pocketfft
 target_compile_definitions(${PROJECT_NAME} PRIVATE KISSFFT_SUPPORT POCKETFFT_SUPPORT)
 
 find_package(FFTW3)
-if (FFTW3_FOUND)
-  target_link_libraries(${PROJECT_NAME} PRIVATE fftw::fftw)
-  target_compile_definitions(${PROJECT_NAME} PRIVATE FFTW_SUPPORT)
+if (FFTW3_FOUND AND TARGET FFTW3::fftw3)
+    target_link_libraries(${PROJECT_NAME} PRIVATE FFTW3::fftw3)
+    target_compile_definitions(${PROJECT_NAME} PRIVATE FFTW_SUPPORT)
 endif()

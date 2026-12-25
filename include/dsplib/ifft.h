@@ -20,8 +20,9 @@ public:
 
     /**
      * @brief c2r iFFT solve
-     * @param x [in] input array[n]
-     * @param r [out] result array[n]
+     * @param x [in] full spectrum of n complex bins or the first n/2 + 1 bins
+     * @param r [out] n real samples
+     * @pre With FFTW, the input and output buffers must not overlap.
      */
     virtual void solve(span_t<cmplx_t> x, mut_span_t<real_t> r) const {
         r = this->solve(x);
