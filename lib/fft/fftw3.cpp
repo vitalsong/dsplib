@@ -1,9 +1,11 @@
 #include "fft/factory.h"
 
 #include <fftw3.h>
+#include <cstddef>
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <type_traits>
 
 namespace dsplib::internal {
 namespace {
@@ -16,12 +18,21 @@ namespace {
 
 using Plan = DSP_FFTW(plan);
 using Complex = DSP_FFTW(complex);
+static_assert(std::is_standard_layout_v<cmplx_t>);
+static_assert(offsetof(cmplx_t, re) == 0 && offsetof(cmplx_t, im) == sizeof(real_t));
+static_assert(alignof(cmplx_t) >= alignof(Complex));
 static_assert(sizeof(cmplx_t) == sizeof(Complex));
 
 std::mutex planner_mutex;
 
 Complex* as_complex(cmplx_t* data) {
     return reinterpret_cast<Complex*>(data);
+}
+
+template<typename T, typename U>
+bool overlaps(const span_t<T>& x, const mut_span_t<U>& r) {
+    const auto less = std::less<const void*>{};
+    return less(x.data(), r.data() + r.size()) && less(r.data(), x.data() + x.size());
 }
 
 // FFTW's new-array API requires the alignment and aliasing used during planning.
@@ -74,8 +85,8 @@ public:
         DSP_FFTW(destroy_plan)(fallback_);
     }
 
-    Plan select(real_t* in, real_t* out) const {
-        const int a = DSP_FFTW(alignment_of)(in);
+    Plan select(const real_t* in, real_t* out) const {
+        const int a = DSP_FFTW(alignment_of)(const_cast<real_t*>(in));
         const int b = DSP_FFTW(alignment_of)(out);
         if (a == alignment_ && b == alignment_) {
             return variants_[0];
@@ -101,13 +112,13 @@ class FFTWPlanC final : public FftPlanC
 public:
     explicit FFTWPlanC(int n, int sign)
       : n_(n)
-      , scale_(sign == FFTW_FORWARD ? 1 : real_t(1) / n)
       , separate_(n, Plans::Layout::Separate, [=](Complex* in, Complex* out, unsigned flags) {
           return DSP_FFTW(plan_dft_1d)(n, in, out, sign, flags | FFTW_PRESERVE_INPUT);
       })
       , inplace_(n, Plans::Layout::Inplace, [=](Complex* in, Complex*, unsigned flags) {
           return DSP_FFTW(plan_dft_1d)(n, in, in, sign, flags);
-      }) {
+      })
+      , scale_(sign == FFTW_FORWARD ? 1 : real_t(1) / n) {
     }
 
     arr_cmplx solve(span_cmplx x) const override {
@@ -118,8 +129,7 @@ public:
 
     void solve(span_cmplx x, mut_span_t<cmplx_t> r) const override {
         DSPLIB_ASSERT(x.size() == n_ && r.size() == n_, "FFT buffers must have size n");
-        const auto less = std::less<const cmplx_t*>{};
-        if (less(x.data(), r.data() + n_) && less(r.data(), x.data() + n_)) {
+        if (overlaps(x, r)) {
             // Preserve the old semantics for partially overlapping slices.
             if (x.data() != r.data()) {
                 r.assign(x);
@@ -131,7 +141,7 @@ public:
         // FFTW takes a mutable pointer even for FFTW_PRESERVE_INPUT.
         auto* in = as_complex(const_cast<cmplx_t*>(x.data()));
         auto* out = as_complex(r.data());
-        DSP_FFTW(execute_dft)(separate_.select(*in, *out), in, out);
+        DSP_FFTW(execute_dft)(separate_.select(&x[0].re, &r[0].re), in, out);
         if (scale_ != 1) {
             r *= scale_;
         }
@@ -141,7 +151,7 @@ public:
         auto x = inp.get();
         DSPLIB_ASSERT(x.size() == n_, "inplace FFT buffer must have size n");
         auto* data = as_complex(x.data());
-        DSP_FFTW(execute_dft)(inplace_.select(*data, *data), data, data);
+        DSP_FFTW(execute_dft)(inplace_.select(&x[0].re, &x[0].re), data, data);
         if (scale_ != 1) {
             x *= scale_;
         }
@@ -153,9 +163,9 @@ public:
 
 private:
     const int n_;
-    const real_t scale_;
     Plans separate_;
     Plans inplace_;
+    const real_t scale_;
 };
 
 class FFTWPlanR final : public FftPlanR
@@ -176,9 +186,10 @@ public:
 
     void solve(span_real x, mut_span_t<cmplx_t> r) const override {
         DSPLIB_ASSERT(x.size() == n_ && r.size() == n_, "real FFT buffers must have size n");
+        DSPLIB_ASSERT(!overlaps(x, r), "real FFT buffers must be disjoint");
         auto* in = const_cast<real_t*>(x.data());
         auto* out = as_complex(r.data());
-        DSP_FFTW(execute_dft_r2c)(plans_.select(in, *out), in, out);
+        DSP_FFTW(execute_dft_r2c)(plans_.select(in, &r[0].re), in, out);
         // dsplib returns the full Hermitian spectrum.
         for (int i = 1; i <= (n_ - 1) / 2; ++i) {
             r[n_ - i] = r[i].conj();
@@ -213,8 +224,9 @@ public:
     void solve(span_cmplx x, mut_span_t<real_t> r) const override {
         DSPLIB_ASSERT(x.size() == n_ || x.size() == n_ / 2 + 1, "input size must be n or n/2+1");
         DSPLIB_ASSERT(r.size() == n_, "real IFFT output must have size n");
+        DSPLIB_ASSERT(!overlaps(x, r), "real IFFT buffers must be disjoint");
         auto* in = as_complex(const_cast<cmplx_t*>(x.data()));
-        DSP_FFTW(execute_dft_c2r)(plans_.select(*in, r.data()), in, r.data());
+        DSP_FFTW(execute_dft_c2r)(plans_.select(&x[0].re, r.data()), in, r.data());
         r *= real_t(1) / n_;
     }
 

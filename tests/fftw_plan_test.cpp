@@ -84,13 +84,19 @@ TEST(FFTWPlan, ComplexReferenceDft) {
 TEST(FFTWPlan, OverlappingComplexBuffers) {
     constexpr int n = 64;
     auto f = internal::get_fft_plan(n);
-    for (int src : {0, 1}) {
-        for (int dst : {0, 1}) {
-            arr_cmplx storage(n + 1);
+    auto g = internal::get_ifft_plan(n);
+    for (int src : {0, 1, n - 1, n}) {
+        for (int dst : {0, 1, n - 1, n}) {
+            arr_cmplx storage(2 * n);
             storage[src + 1] = 1;
             mut_span_t<cmplx_t> result(storage.data() + dst, n);
             f->solve(span_cmplx(storage.data() + src, n), result);
             ASSERT_EQ_ARR_CMPLX(result, shifted_impulse_dft(n), tolerance);
+            mut_span_t<cmplx_t> restored(storage.data() + src, n);
+            g->solve(result, restored);
+            arr_cmplx impulse(n);
+            impulse[1] = 1;
+            ASSERT_EQ_ARR_CMPLX(restored, impulse, tolerance);
         }
     }
 }
@@ -99,12 +105,12 @@ TEST(FFTWPlan, RealBuffers) {
     for (int n : {1, 2, 17, 64, 75, 2560}) {
         auto f = internal::get_rfft_plan(n);
         auto g = internal::get_irfft_plan(n);
-        for (int offset : {0, 1}) {
+        for (int offset : {0, 1, 2, 3}) {
             SCOPED_TRACE(::testing::Message() << n << " offset " << offset);
-            arr_real x(n + 1), y(n + 1);
+            arr_real x(n + offset), y(n + offset);
             x[offset + (n > 1 ? 1 : 0)] = 1;
             const auto original = x;
-            arr_cmplx spectrum(n + 1);
+            arr_cmplx spectrum(n + offset);
             mut_span_t<cmplx_t> output(spectrum.data() + offset, n);
             span_real input(x.data() + offset, n);
             f->solve(input, output);
@@ -113,18 +119,28 @@ TEST(FFTWPlan, RealBuffers) {
             ASSERT_EQ_ARR_CMPLX(f->solve(input), output, tolerance);
             const auto saved = spectrum;
             for (int size : {n, n / 2 + 1}) {
-                span_cmplx bins(output.data(), size);
+                arr_cmplx storage(size + offset);
+                mut_span_t<cmplx_t> bins(storage.data() + offset, size);
+                bins.assign(span_cmplx(output.data(), size));
                 g->solve(bins, mut_span_t<real_t>(y.data() + offset, n));
                 ASSERT_EQ_ARR_REAL(y, original, tolerance);
                 ASSERT_EQ_ARR_REAL(g->solve(bins), input, tolerance);
-                ASSERT_EQ_ARR_CMPLX(spectrum, saved, 0);
+                ASSERT_EQ_ARR_CMPLX(bins, span_cmplx(saved.data() + offset, size), 0);
             }
         }
     }
 }
 
 #ifndef DSPLIB_NO_EXCEPTIONS
+TEST(FFTWPlan, RealOverlap) {
+    arr_cmplx x(1);
+    mut_span_t<real_t> component(&x[0].im, 1);
+    EXPECT_THROW(internal::get_rfft_plan(1)->solve(component, x), std::runtime_error);
+    EXPECT_THROW(internal::get_irfft_plan(1)->solve(x, component), std::runtime_error);
+}
+
 TEST(FFTWPlan, InvalidSizes) {
+    EXPECT_THROW(internal::get_ifft_plan(0), std::runtime_error);
     arr_cmplx x(32), short_x(31);
     arr_real r(32), short_r(31);
     auto f = internal::get_fft_plan(32);

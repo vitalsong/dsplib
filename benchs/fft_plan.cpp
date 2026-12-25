@@ -6,7 +6,7 @@ using namespace dsplib;
 
 namespace {
 
-// Offset one complex sample exercises the alignment fallback on FP32/SSE.
+// Offset one complex sample exercises a shifted alignment class on FP32/SSE.
 void BM_PlanForward(benchmark::State& state) {
     const int n = int(state.range(0));
     const int offset = int(state.range(1));
