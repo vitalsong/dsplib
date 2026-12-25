@@ -28,6 +28,11 @@ void BM_PlanInplacePair(benchmark::State& state) {
     x[0] = 1;
     auto f = fft_plan_c(n);
     auto g = ifft_plan_c(n);
+
+    // Initialize both lazy FFTW in-place plans before timing.
+    f->solve(inplace(x));
+    g->solve(inplace(x));
+
     for (auto _ : state) {
         f->solve(inplace(x));
         g->solve(inplace(x));
