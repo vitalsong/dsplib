@@ -15,6 +15,9 @@ CPMAddPackage(NAME googletest
 )
 
 file(GLOB_RECURSE TEST_SOURCES "*.cpp" "*.h")
+if(NOT DSPLIB_FFT_BACKEND STREQUAL "fftw")
+    list(REMOVE_ITEM TEST_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/fftw_plan_test.cpp")
+endif()
 add_executable(${PROJECT_NAME} ${TEST_SOURCES})
 
 target_include_directories(${PROJECT_NAME} PRIVATE 

@@ -45,6 +45,7 @@ target_compile_definitions(pocketfft INTERFACE POCKETFFT_CACHE_SIZE=1 POCKETFFT_
 set(BENCH_SOURCES
     main.cpp
     math.cpp
+    fft_plan.cpp
     fft.cpp
     ifft.cpp
     audio.cpp

@@ -1,149 +1,237 @@
 #include "fft/factory.h"
 
 #include <fftw3.h>
+#include <functional>
+#include <memory>
 #include <mutex>
 
 namespace dsplib::internal {
-
-static std::mutex g_mutex;
-
 namespace {
 
-static_assert(sizeof(real_t) == sizeof(double), "real_t type must be float64");
+#ifdef DSPLIB_USE_FLOAT32
+#define DSP_FFTW FFTW_MANGLE_FLOAT
+#else
+#define DSP_FFTW FFTW_MANGLE_DOUBLE
+#endif
 
-//------------------------------------------------------------------------------------------------------------------------
-//complex FFT/IFFT
-class FFTWPlanC : public FftPlanC
+using Plan = DSP_FFTW(plan);
+using Complex = DSP_FFTW(complex);
+static_assert(sizeof(cmplx_t) == sizeof(Complex));
+
+std::mutex planner_mutex;
+
+Complex* as_complex(cmplx_t* data) {
+    return reinterpret_cast<Complex*>(data);
+}
+
+// FFTW's new-array API requires the alignment and aliasing used during planning.
+// Only the unaligned fallback disables SIMD. Neither plan retains user buffers.
+class Plans
 {
 public:
-    explicit FFTWPlanC(int n, bool forward = true)
-      : n_{n}
-      , scale_(forward ? 1 : (real_t(1) / n_))
-      , out_(n) {
-        std::lock_guard<std::mutex> lk(g_mutex);
-        const int sign = forward ? FFTW_FORWARD : FFTW_BACKWARD;
-        in_ = (fftw_complex*)fftw_malloc(sizeof(fftw_complex) * n);
-        plan_ = fftw_plan_dft_1d(n, in_, reinterpret_cast<fftw_complex*>(out_.data()), sign,
-                                 FFTW_MEASURE | FFTW_DESTROY_INPUT);
-    }
+    enum class Layout { Separate, Inplace, Real };
 
-    virtual ~FFTWPlanC() {
-        std::lock_guard<std::mutex> lk(g_mutex);
-        fftw_destroy_plan(plan_);
-        fftw_free(in_);
-    }
-
-    dsplib::arr_cmplx solve(span_t<cmplx_t> x) const final {
-        DSPLIB_ASSERT(x.size() == n_, "input size must be equal `n`");
-        std::memcpy(in_, x.data(), n_ * sizeof(x[0]));
-        fftw_execute(plan_);
-        out_ *= scale_;
-        return out_;
-    }
-
-    void solve(span_t<cmplx_t> x, mut_span_t<cmplx_t> r) const final {
-        r = this->solve(x);
-    }
-
-    int size() const noexcept final {
-        return n_;
-    }
-
-private:
-    const int n_;
-    real_t scale_{1.0};
-    fftw_complex* in_{nullptr};
-    mutable dsplib::arr_cmplx out_;
-    fftw_plan plan_;
-};
-
-//------------------------------------------------------------------------------------------------------------------------
-//real FFT
-class FFTWPlanR : public FftPlanR
-{
-public:
-    explicit FFTWPlanR(int n)
-      : n_{n}
-      , out_(n) {
-        std::lock_guard<std::mutex> lk(g_mutex);
-        in_ = (real_t*)fftw_malloc(sizeof(real_t) * n);
-        plan_ =
-          fftw_plan_dft_r2c_1d(n, in_, reinterpret_cast<fftw_complex*>(out_.data()), FFTW_MEASURE | FFTW_DESTROY_INPUT);
-    }
-
-    virtual ~FFTWPlanR() {
-        std::lock_guard<std::mutex> lk(g_mutex);
-        fftw_destroy_plan(plan_);
-        fftw_free(in_);
-    }
-
-    dsplib::arr_cmplx solve(span_t<real_t> x) const final {
-        DSPLIB_ASSERT(x.size() == n_, "input size must be equal `n`");
-        std::memcpy(in_, x.data(), n_ * sizeof(x[0]));
-        fftw_execute(plan_);
-        const int n2 = (n_ % 2 == 0) ? (n_ / 2) : (n_ / 2 + 1);
-        for (size_t i = 1; i < n2; ++i) {
-            out_[n_ - i] = out_[i].conj();
+    template<typename Factory>
+    Plans(int n, Layout layout, Factory make) {
+        DSPLIB_ASSERT(n > 0, "FFT size must be positive");
+        std::lock_guard<std::mutex> lock(planner_mutex);
+        using Buffer = std::unique_ptr<Complex, decltype(&DSP_FFTW(free))>;
+        Buffer in(DSP_FFTW(alloc_complex)(size_t(n) + 1), DSP_FFTW(free));
+        Buffer out(DSP_FFTW(alloc_complex)(size_t(n) + 1), DSP_FFTW(free));
+        DSPLIB_ASSERT(in && out, "FFTW planning allocation failed");
+        auto* x = in.get();
+        auto* y = out.get();
+        alignment_ = DSP_FFTW(alignment_of)(*x);
+        shifted_ = DSP_FFTW(alignment_of)(x[1]);
+        variants_[0] = make(x, y, FFTW_MEASURE);
+        DSPLIB_ASSERT(variants_[0], "FFTW plan creation failed");
+        fallback_ = make(x, y, FFTW_ESTIMATE | FFTW_UNALIGNED);
+        if (!fallback_) {
+            DSP_FFTW(destroy_plan)(variants_[0]);
+            DSPLIB_THROW("FFTW unaligned plan creation failed");
         }
-        return out_;
+        // A slice starting one complex sample later can still use SIMD on
+        // some stages. Plan those common offsets without repeating MEASURE.
+        if (shifted_ != alignment_ && layout != Layout::Real) {
+            if (layout == Layout::Separate) {
+                variants_[1] = make(x + 1, y, FFTW_ESTIMATE);
+                variants_[2] = make(x, y + 1, FFTW_ESTIMATE);
+            }
+            variants_[3] = make(x + 1, y + 1, FFTW_ESTIMATE);
+        }
     }
 
-    int size() const noexcept final {
-        return n_;
+    Plans(const Plans&) = delete;
+    Plans& operator=(const Plans&) = delete;
+
+    ~Plans() {
+        std::lock_guard<std::mutex> lock(planner_mutex);
+        for (auto plan : variants_) {
+            if (plan) {
+                DSP_FFTW(destroy_plan)(plan);
+            }
+        }
+        DSP_FFTW(destroy_plan)(fallback_);
+    }
+
+    Plan select(real_t* in, real_t* out) const {
+        const int a = DSP_FFTW(alignment_of)(in);
+        const int b = DSP_FFTW(alignment_of)(out);
+        if (a == alignment_ && b == alignment_) {
+            return variants_[0];
+        }
+        if ((a == alignment_ || a == shifted_) && (b == alignment_ || b == shifted_)) {
+            const int index = (a != alignment_) + 2 * (b != alignment_);
+            if (variants_[index]) {
+                return variants_[index];
+            }
+        }
+        return fallback_;
     }
 
 private:
-    const int n_;
-    real_t* in_{nullptr};
-    mutable dsplib::arr_cmplx out_;
-    fftw_plan plan_;
+    int alignment_;
+    int shifted_;
+    Plan variants_[4]{}; // bit 0: shifted input, bit 1: shifted output
+    Plan fallback_;
 };
 
-//------------------------------------------------------------------------------------------------------------------------
-//real IFFT
-class IFFTWPlanR : public IfftPlanR
+class FFTWPlanC final : public FftPlanC
 {
 public:
-    explicit IFFTWPlanR(int n)
-      : n_{n}
-      , scale_{real_t(1) / n_}
-      , out_(n) {
-        std::lock_guard<std::mutex> lk(g_mutex);
-        in_ = (fftw_complex*)fftw_malloc(sizeof(fftw_complex) * (n_ / 2 + 1));
-        plan_ = fftw_plan_dft_c2r_1d(n, in_, out_.data(), FFTW_MEASURE | FFTW_DESTROY_INPUT);
+    explicit FFTWPlanC(int n, int sign)
+      : n_(n)
+      , scale_(sign == FFTW_FORWARD ? 1 : real_t(1) / n)
+      , separate_(n, Plans::Layout::Separate, [=](Complex* in, Complex* out, unsigned flags) {
+          return DSP_FFTW(plan_dft_1d)(n, in, out, sign, flags | FFTW_PRESERVE_INPUT);
+      })
+      , inplace_(n, Plans::Layout::Inplace, [=](Complex* in, Complex*, unsigned flags) {
+          return DSP_FFTW(plan_dft_1d)(n, in, in, sign, flags);
+      }) {
     }
 
-    virtual ~IFFTWPlanR() {
-        std::lock_guard<std::mutex> lk(g_mutex);
-        fftw_destroy_plan(plan_);
-        fftw_free(in_);
+    arr_cmplx solve(span_cmplx x) const override {
+        arr_cmplx result(n_);
+        solve(x, result);
+        return result;
     }
 
-    dsplib::arr_real solve(span_t<cmplx_t> x) const final {
-        const int n2 = n_ / 2 + 1;
-        DSPLIB_ASSERT((x.size() == n_) || (x.size() == n2), "input size must be equal `n` or `n/2+1`");
-        std::memcpy(in_, x.data(), n2 * sizeof(x[0]));
-        fftw_execute(plan_);
-        out_ *= scale_;
-        return out_;
+    void solve(span_cmplx x, mut_span_t<cmplx_t> r) const override {
+        DSPLIB_ASSERT(x.size() == n_ && r.size() == n_, "FFT buffers must have size n");
+        const auto less = std::less<const cmplx_t*>{};
+        if (less(x.data(), r.data() + n_) && less(r.data(), x.data() + n_)) {
+            // Preserve the old semantics for partially overlapping slices.
+            if (x.data() != r.data()) {
+                r.assign(x);
+            }
+            solve(inplace(r));
+            return;
+        }
+
+        // FFTW takes a mutable pointer even for FFTW_PRESERVE_INPUT.
+        auto* in = as_complex(const_cast<cmplx_t*>(x.data()));
+        auto* out = as_complex(r.data());
+        DSP_FFTW(execute_dft)(separate_.select(*in, *out), in, out);
+        if (scale_ != 1) {
+            r *= scale_;
+        }
     }
 
-    int size() const noexcept final {
+    void solve(inplace_cmplx inp) const override {
+        auto x = inp.get();
+        DSPLIB_ASSERT(x.size() == n_, "inplace FFT buffer must have size n");
+        auto* data = as_complex(x.data());
+        DSP_FFTW(execute_dft)(inplace_.select(*data, *data), data, data);
+        if (scale_ != 1) {
+            x *= scale_;
+        }
+    }
+
+    int size() const noexcept override {
         return n_;
     }
 
 private:
     const int n_;
     const real_t scale_;
-    fftw_complex* in_{nullptr};
-    mutable dsplib::arr_real out_;
-    fftw_plan plan_;
+    Plans separate_;
+    Plans inplace_;
 };
 
+class FFTWPlanR final : public FftPlanR
+{
+public:
+    explicit FFTWPlanR(int n)
+      : n_(n)
+      , plans_(n, Plans::Layout::Real, [=](Complex* in, Complex* out, unsigned flags) {
+          return DSP_FFTW(plan_dft_r2c_1d)(n, *in, out, flags | FFTW_PRESERVE_INPUT);
+      }) {
+    }
+
+    arr_cmplx solve(span_real x) const override {
+        arr_cmplx result(n_);
+        solve(x, result);
+        return result;
+    }
+
+    void solve(span_real x, mut_span_t<cmplx_t> r) const override {
+        DSPLIB_ASSERT(x.size() == n_ && r.size() == n_, "real FFT buffers must have size n");
+        auto* in = const_cast<real_t*>(x.data());
+        auto* out = as_complex(r.data());
+        DSP_FFTW(execute_dft_r2c)(plans_.select(in, *out), in, out);
+        // dsplib returns the full Hermitian spectrum.
+        for (int i = 1; i <= (n_ - 1) / 2; ++i) {
+            r[n_ - i] = r[i].conj();
+        }
+    }
+
+    int size() const noexcept override {
+        return n_;
+    }
+
+private:
+    const int n_;
+    Plans plans_;
+};
+
+class IFFTWPlanR final : public IfftPlanR
+{
+public:
+    explicit IFFTWPlanR(int n)
+      : n_(n)
+      , plans_(n, Plans::Layout::Real, [=](Complex* in, Complex* out, unsigned flags) {
+          return DSP_FFTW(plan_dft_c2r_1d)(n, in, *out, flags | FFTW_PRESERVE_INPUT);
+      }) {
+    }
+
+    arr_real solve(span_cmplx x) const override {
+        arr_real result(n_);
+        solve(x, result);
+        return result;
+    }
+
+    void solve(span_cmplx x, mut_span_t<real_t> r) const override {
+        DSPLIB_ASSERT(x.size() == n_ || x.size() == n_ / 2 + 1, "input size must be n or n/2+1");
+        DSPLIB_ASSERT(r.size() == n_, "real IFFT output must have size n");
+        auto* in = as_complex(const_cast<cmplx_t*>(x.data()));
+        DSP_FFTW(execute_dft_c2r)(plans_.select(*in, r.data()), in, r.data());
+        r *= real_t(1) / n_;
+    }
+
+    int size() const noexcept override {
+        return n_;
+    }
+
+private:
+    const int n_;
+    Plans plans_;
+};
+
+#undef DSP_FFTW
 }   // namespace
 
 std::shared_ptr<FftPlanC> get_fft_plan(int n) {
-    return std::make_shared<FFTWPlanC>(n, true);
+    return std::make_shared<FFTWPlanC>(n, FFTW_FORWARD);
 }
 
 std::shared_ptr<FftPlanR> get_rfft_plan(int n) {
@@ -151,7 +239,7 @@ std::shared_ptr<FftPlanR> get_rfft_plan(int n) {
 }
 
 std::shared_ptr<IfftPlanC> get_ifft_plan(int n) {
-    return std::make_shared<FFTWPlanC>(n, false);
+    return std::make_shared<FFTWPlanC>(n, FFTW_BACKWARD);
 }
 
 std::shared_ptr<IfftPlanR> get_irfft_plan(int n) {
