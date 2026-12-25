@@ -5,6 +5,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <type_traits>
 
 namespace dsplib::internal {
@@ -110,13 +111,12 @@ private:
 class FFTWPlanC final : public FftPlanC
 {
 public:
+    // TODO: Allow callers to specialize the plan for a buffer layout at construction.
     explicit FFTWPlanC(int n, int sign)
       : n_(n)
+      , sign_(sign)
       , separate_(n, Plans::Layout::Separate, [=](Complex* in, Complex* out, unsigned flags) {
           return DSP_FFTW(plan_dft_1d)(n, in, out, sign, flags | FFTW_PRESERVE_INPUT);
-      })
-      , inplace_(n, Plans::Layout::Inplace, [=](Complex* in, Complex*, unsigned flags) {
-          return DSP_FFTW(plan_dft_1d)(n, in, in, sign, flags);
       })
       , scale_(sign == FFTW_FORWARD ? 1 : real_t(1) / n) {
     }
@@ -130,11 +130,7 @@ public:
     void solve(span_cmplx x, mut_span_t<cmplx_t> r) const override {
         DSPLIB_ASSERT(x.size() == n_ && r.size() == n_, "FFT buffers must have size n");
         if (overlaps(x, r)) {
-            // Preserve the old semantics for partially overlapping slices.
-            if (x.data() != r.data()) {
-                r.assign(x);
-            }
-            solve(inplace(r));
+            solve_inplace(x, r);
             return;
         }
 
@@ -150,11 +146,7 @@ public:
     void solve(inplace_cmplx inp) const override {
         auto x = inp.get();
         DSPLIB_ASSERT(x.size() == n_, "inplace FFT buffer must have size n");
-        auto* data = as_complex(x.data());
-        DSP_FFTW(execute_dft)(inplace_.select(&x[0].re, &x[0].re), data, data);
-        if (scale_ != 1) {
-            x *= scale_;
-        }
+        solve_inplace(x, x);
     }
 
     int size() const noexcept override {
@@ -162,9 +154,29 @@ public:
     }
 
 private:
+    void solve_inplace(span_cmplx x, mut_span_t<cmplx_t> r) const {
+        std::call_once(inplace_once_, [this] {
+            inplace_.emplace(n_, Plans::Layout::Inplace, [this](Complex* in, Complex*, unsigned flags) {
+                return DSP_FFTW(plan_dft_1d)(n_, in, in, sign_, flags);
+            });
+        });
+
+        // Move overlapping input only after planning has succeeded.
+        if (x.data() != r.data()) {
+            r.assign(x);
+        }
+        auto* data = as_complex(r.data());
+        DSP_FFTW(execute_dft)(inplace_->select(&r[0].re, &r[0].re), data, data);
+        if (scale_ != 1) {
+            r *= scale_;
+        }
+    }
+
     const int n_;
+    const int sign_;
     Plans separate_;
-    Plans inplace_;
+    mutable std::once_flag inplace_once_;
+    mutable std::optional<Plans> inplace_;
     const real_t scale_;
 };
 

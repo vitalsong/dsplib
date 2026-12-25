@@ -3,6 +3,7 @@
 
 #include <cmath>
 #include <complex>
+#include <future>
 #include <limits>
 
 using namespace dsplib;
@@ -79,6 +80,29 @@ TEST(FFTWPlan, ComplexReferenceDft) {
     ASSERT_EQ_ARR_CMPLX(x, reference, tolerance * n);
     g->solve(inplace(x));
     ASSERT_EQ_ARR_CMPLX(x, original, tolerance);
+}
+
+TEST(FFTWPlan, ConcurrentFirstInplace) {
+    constexpr int n = 75;
+    auto plan = internal::get_fft_plan(n);
+    const auto expected = shifted_impulse_dft(n);
+    std::promise<void> start;
+    auto ready = start.get_future().share();
+    auto run = [&](int offset) {
+        arr_cmplx x(n + offset);
+        x[offset + 1] = 1;
+        mut_span_t<cmplx_t> data(x.data() + offset, n);
+        ready.wait();
+        plan->solve(inplace(data));
+        return x;
+    };
+    auto first = std::async(std::launch::async, run, 0);
+    auto second = std::async(std::launch::async, run, 1);
+    start.set_value();
+    const auto aligned = first.get();
+    const auto shifted = second.get();
+    ASSERT_EQ_ARR_CMPLX(aligned, expected, tolerance);
+    ASSERT_EQ_ARR_CMPLX(span_cmplx(shifted.data() + 1, n), expected, tolerance);
 }
 
 TEST(FFTWPlan, OverlappingComplexBuffers) {
